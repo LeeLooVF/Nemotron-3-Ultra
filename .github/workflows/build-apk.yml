@@ -1,0 +1,234 @@
+# .github/workflows/build-apk.yml
+name: Build Android APK (Release + Debug)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      buildType:
+        description: 'Type de build'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+
+env:
+  NODE_VERSION: '20'
+  JAVA_VERSION: '17'
+  GRADLE_VERSION: '8.5'
+
+jobs:
+  # Job 1: Tests et Lint
+  test:
+    name: Test & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Run lint
+        run: npm run lint
+      
+      - name: Run tests
+        run: npm run test
+      
+      - name: Type check
+        run: npx tsc --noEmit
+
+  # Job 2: Génération des assets
+  build-assets:
+    name: Build Assets
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      
+      - name: Install Python deps
+        run: |
+          pip install pillow
+      
+      - name: Download Drive assets (portraits + planches)
+        run: |
+          python3 scripts/fetch-drive-assets.py || true
+      
+      - name: Generate game assets (vignettes + atlases + icons)
+        run: npm run build:assets
+      
+      - name: Upload assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-assets
+          path: public/assets/
+          retention-days: 7
+
+  # Job 3: Build Web (Vite + PWA)
+  build-web:
+    name: Build Web App
+    runs-on: ubuntu-latest
+    needs: build-assets
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+      
+      - name: Download assets
+        uses: actions/download-artifact@v4
+        with:
+          name: game-assets
+          path: public/assets/
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Build web app
+        run: npm run build
+      
+      - name: Upload web build
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-build
+          path: www/
+          retention-days: 7
+
+  # Job 4: Build Android APK
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    needs: build-web
+    strategy:
+      matrix:
+        buildType: [release, debug]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Download web build
+        uses: actions/download-artifact@v4
+        with:
+          name: web-build
+          path: www/
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+      
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+      
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          api-level: 34
+          ndk-version: r26b
+          cmdline-tools-version: 'latest'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Setup Capacitor
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+      
+      - name: Sync Capacitor
+        run: npx cap sync android
+      
+      - name: Configure signing (release only)
+        if: matrix.buildType == 'release'
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/app/release.keystore
+          cat > android/key.properties <<EOF
+          storePassword=${{ secrets.KEYSTORE_PASSWORD }}
+          keyPassword=${{ secrets.KEY_PASSWORD }}
+          keyAlias=${{ secrets.KEY_ALIAS }}
+          storeFile=release.keystore
+          EOF
+      
+      - name: Build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assemble${{ matrix.buildType == 'release' && 'Release' || 'Debug' }} \
+            -Pandroid.injected.signing.store.file=release.keystore \
+            -Pandroid.injected.signing.store.password=${{ secrets.KEYSTORE_PASSWORD }} \
+            -Pandroid.injected.signing.key.alias=${{ secrets.KEY_ALIAS }} \
+            -Pandroid.injected.signing.key.password=${{ secrets.KEY_PASSWORD }}
+      
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SuperMarketU-Tycoon-APK-${{ matrix.buildType }}
+          path: android/app/build/outputs/apk/${{ matrix.buildType }}/app-${{ matrix.buildType }}.apk
+          retention-days: 30
+
+  # Job 5: Release GitHub (sur tag)
+  release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: build-android
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: SuperMarketU-Tycoon-APK-release
+          path: release/
+      
+      - name: Download debug APK
+        uses: actions/download-artifact@v4
+        with:
+          name: SuperMarketU-Tycoon-APK-debug
+          path: debug/
+      
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/app-release.apk
+            debug/app-debug.apk
+          generate_release_notes: true
+          draft: false
+          prerelease: false
